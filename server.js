@@ -52,23 +52,33 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
     let errorOutput = '';
     let settled = false;
     
+    console.log(`[SSH] 开始连接: ${username}@${host}:${port || 22}`);
+    
     // 超时处理
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        conn.end();
-        reject(new Error(`命令执行超时（${timeout}ms）`));
+        try { conn.end(); } catch (e) { /* ignore */ }
+        console.log(`[SSH] 连接超时: ${timeout}ms`);
+        reject(new Error(`连接超时（${timeout}ms），请检查服务器地址和端口是否正确`));
       }
     }, timeout);
 
+    // 调试事件
+    conn.on('debug', (message) => {
+      console.log(`[SSH DEBUG] ${message}`);
+    });
+
     conn.on('ready', () => {
+      console.log(`[SSH] 连接成功，执行命令: ${command}`);
       conn.exec(command, (err, stream) => {
         if (err) {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            conn.end();
-            reject(new Error(`SSH 连接错误: ${err.message}`));
+            try { conn.end(); } catch (e) { /* ignore */ }
+            console.log(`[SSH] 执行错误: ${err.message}`);
+            reject(new Error(`SSH 执行错误: ${err.message}`));
           }
           return;
         }
@@ -77,8 +87,9 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            conn.end();
+            try { conn.end(); } catch (e) { /* ignore */ }
             const finalOutput = output || errorOutput || '命令执行完成';
+            console.log(`[SSH] 执行完成，退出码: ${code || 0}`);
             resolve({ output: finalOutput.trim(), exitCode: code || 0 });
           }
         });
@@ -97,8 +108,27 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`SSH 连接失败: ${err.message}`));
+        try { conn.end(); } catch (e) { /* ignore */ }
+        console.log(`[SSH] 连接错误: ${err.message}`);
+        
+        // 提供更友好的错误消息
+        let errorMsg = err.message;
+        if (err.message.includes('ECONNREFUSED')) {
+          errorMsg = `无法连接到 ${host}:${port || 22}，连接被拒绝。请检查服务器地址和端口是否正确，以及服务器是否允许外部SSH连接。`;
+        } else if (err.message.includes('ETIMEDOUT') || err.message.includes('Timed out')) {
+          errorMsg = `连接 ${host}:${port || 22} 超时。请检查服务器地址是否正确，以及防火墙是否开放了SSH端口。`;
+        } else if (err.message.includes('ENOTFOUND') || err.message.includes('getaddrinfo')) {
+          errorMsg = `无法解析服务器地址 ${host}。请检查服务器地址是否正确。`;
+        } else if (err.message.includes('authentication') || err.message.includes('denied')) {
+          errorMsg = `认证失败。请检查用户名和密码（私钥）是否正确。`;
+        }
+        
+        reject(new Error(errorMsg));
       }
+    });
+
+    conn.on('close', () => {
+      console.log(`[SSH] 连接关闭`);
     });
 
     // 构建连接配置
@@ -106,18 +136,49 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
       host,
       port: port || 22,
       username,
-      readyTimeout: timeout,
-      // 跳过主机密钥检查（仅用于测试环境）
+      // 连接超时（比整体超时短一些）
+      readyTimeout: Math.min(timeout, 20000),
+      // 跳过主机密钥检查
       hostVerifier: () => true,
+      // 尝试保持连接
+      keepaliveInterval: 0,
+      // 算法配置
+      algorithms: {
+        kex: [
+          'ecdh-sha2-nistp256',
+          'ecdh-sha2-nistp384',
+          'ecdh-sha2-nistp521',
+          'diffie-hellman-group-exchange-sha256',
+          'diffie-hellman-group14-sha256',
+          'diffie-hellman-group14-sha1'
+        ],
+        cipher: [
+          'aes128-ctr',
+          'aes192-ctr',
+          'aes256-ctr',
+          'aes128-gcm@openssh.com',
+          'aes256-gcm@openssh.com'
+        ],
+        serverHostKey: [
+          'ssh-rsa',
+          'ecdsa-sha2-nistp256',
+          'ecdsa-sha2-nistp384',
+          'ecdsa-sha2-nistp521',
+          'ssh-ed25519',
+          'rsa-sha2-256',
+          'rsa-sha2-512'
+        ],
+        hmac: [
+          'hmac-sha2-256',
+          'hmac-sha2-512',
+          'hmac-sha1'
+        ]
+      }
     };
 
     // 添加认证信息
     if (privateKey) {
       connectConfig.privateKey = privateKey;
-      // 如果私钥有密码
-      if (privateKeyPassphrase) {
-        connectConfig.passphrase = privateKeyPassphrase;
-      }
     } else if (password) {
       connectConfig.password = password;
     } else {
@@ -130,11 +191,13 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
     }
 
     try {
+      console.log(`[SSH] 正在连接...`);
       conn.connect(connectConfig);
     } catch (err) {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        console.log(`[SSH] 连接配置错误: ${err.message}`);
         reject(new Error(`连接配置错误: ${err.message}`));
       }
     }
@@ -143,27 +206,33 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
 
 // 健康检查
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', message: 'SSH 执行服务运行中', version: '1.1.0' });
+  res.json({ status: 'ok', message: 'SSH 执行服务运行中', version: '1.2.0' });
 });
 
 // SSH 执行接口
 app.post('/ssh_execute', async (req, res) => {
+  console.log(`[API] 收到 SSH 执行请求 from ${req.ip}`);
+  
   try {
     // 简单的 API Key 验证
     const apiKey = req.headers['x-api-key'];
     const validApiKey = process.env.SSH_API_KEY || 'ssh-secret-2024-abc123';
     
     if (apiKey !== validApiKey) {
+      console.log(`[API] API Key 无效`);
       return res.status(401).json({ error: '无效的 API Key' });
     }
 
     // 限流检查
     const clientId = req.ip || req.headers['x-forwarded-for'] || 'unknown';
     if (!checkRateLimit(clientId)) {
+      console.log(`[API] 请求过于频繁`);
       return res.status(429).json({ error: '请求过于频繁，请稍后再试' });
     }
 
     const { host, port, username, password, privateKey, command, timeout } = req.body;
+
+    console.log(`[API] 目标服务器: ${host}:${port || 22}, 用户: ${username}`);
 
     // 参数验证
     if (!host || !username) {
@@ -189,6 +258,7 @@ app.post('/ssh_execute', async (req, res) => {
       timeout || 30000
     );
 
+    console.log(`[API] 执行成功`);
     res.json({
       success: true,
       output: result.output,
@@ -196,7 +266,7 @@ app.post('/ssh_execute', async (req, res) => {
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    console.error('SSH 执行错误:', error);
+    console.error(`[API] 执行失败: ${error.message}`);
     res.status(500).json({ 
       error: error.message || '执行失败',
       timestamp: new Date().toISOString(),
@@ -206,7 +276,7 @@ app.post('/ssh_execute', async (req, res) => {
 
 // 错误处理
 app.use((err, req, res, next) => {
-  console.error('服务器错误:', err);
+  console.error('[Error]', err);
   res.status(500).json({ error: '服务器内部错误' });
 });
 
