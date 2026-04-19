@@ -4,6 +4,7 @@
 
 const express = require('express');
 const cors = require('cors');
+const net = require('net');
 const { Client } = require('ssh2');
 
 const app = express();
@@ -206,7 +207,65 @@ function executeSSHCommand(host, port, username, password, privateKey, command, 
 
 // 健康检查
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', message: 'SSH 执行服务运行中', version: '1.2.0' });
+  res.json({ status: 'ok', message: 'SSH 执行服务运行中', version: '1.3.0' });
+});
+
+// TCP 端口检测接口
+app.post('/test_connection', async (req, res) => {
+  const { host, port = 22, timeout = 5000 } = req.body;
+  
+  if (!host) {
+    return res.status(400).json({ error: '缺少参数: host' });
+  }
+  
+  console.log(`[TEST] 检测 ${host}:${port} 连通性...`);
+  
+  const startTime = Date.now();
+  
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    
+    socket.setTimeout(timeout);
+    
+    socket.on('connect', () => {
+      const duration = Date.now() - startTime;
+      console.log(`[TEST] ${host}:${port} 连接成功 (${duration}ms)`);
+      socket.destroy();
+      res.json({
+        success: true,
+        reachable: true,
+        duration,
+        message: `成功连接到 ${host}:${port}`
+      });
+      resolve();
+    });
+    
+    socket.on('timeout', () => {
+      console.log(`[TEST] ${host}:${port} 连接超时`);
+      socket.destroy();
+      res.status(500).json({
+        success: false,
+        reachable: false,
+        error: '连接超时',
+        message: `无法连接到 ${host}:${port}，可能是防火墙阻止或服务器不可达`
+      });
+      resolve();
+    });
+    
+    socket.on('error', (err) => {
+      const duration = Date.now() - startTime;
+      console.log(`[TEST] ${host}:${port} 连接失败: ${err.message}`);
+      res.status(500).json({
+        success: false,
+        reachable: false,
+        error: err.message,
+        message: `连接失败: ${err.message}`
+      });
+      resolve();
+    });
+    
+    socket.connect(port, host);
+  });
 });
 
 // SSH 执行接口
